@@ -28,6 +28,22 @@ def read_summary(path):
             counts[r["provincia"]] += 1
     return dict(sorted(counts.items()))
 
+def write_grid_geometry(source, target):
+    """Project historical grid centres to their original metric CRS."""
+    from pyproj import Transformer
+    to_grid = Transformer.from_crs("EPSG:4326", "EPSG:32632", always_xy=True)
+    to_map = Transformer.from_crs("EPSG:32632", "EPSG:4326", always_xy=True)
+    with source.open(encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    x, y = to_grid.transform([float(r["longitude"]) for r in rows],
+                             [float(r["latitude"]) for r in rows])
+    corners = []
+    for dx, dy in ((-250, -250), (250, -250), (250, 250), (-250, 250)):
+        lon, lat = to_map.transform([v + dx for v in x], [v + dy for v in y])
+        corners.append([[round(a, 7), round(b, 7)] for a, b in zip(lat, lon)])
+    target.write_text(json.dumps(list(zip(*corners)), separators=(",", ":")), encoding="utf-8")
+
+
 def build(include_data=False):
     output = ROOT / "site_dist"
     if output.is_symlink():
@@ -63,6 +79,14 @@ def build(include_data=False):
         dest = output / "data/output" / CSV.name
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(CSV, dest)
+        geometry_path = dest.with_name("grid_geometry.json")
+        write_grid_geometry(CSV, geometry_path)
+        geometry = json.loads(geometry_path.read_text(encoding="utf-8"))
+        if len(geometry) != sum(summary.values()) or any(
+            len(cell) != 4 or any(len(point) != 2 or not all(math.isfinite(v) for v in point)
+                                  for point in cell) for cell in geometry
+        ):
+            raise ValueError("Grid geometry does not match the score CSV")
     (output / "site-config.json").write_text(json.dumps({
         "include_data": include_data, "provinces": summary if include_data else {},
     }), encoding="utf-8")
