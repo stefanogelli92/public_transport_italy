@@ -1,0 +1,47 @@
+name: Publish Public Transport Italy
+on:
+  workflow_dispatch:
+    inputs:
+      include_data:
+        description: Include historical score CSV (only after verifying publication rights)
+        type: boolean
+        default: false
+        required: true
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: public-transport-pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build static site
+        env:
+          INCLUDE_DATA: ${{ inputs.include_data }}
+        run: |
+          if [ "$INCLUDE_DATA" = "true" ]; then
+            python tools/build_site.py --include-data
+          else
+            python tools/build_site.py
+          fi
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site_dist
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4

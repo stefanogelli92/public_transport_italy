@@ -1,6 +1,5 @@
 numpy
 pandas
-streamlit
 geopandas
 folium
 streamlit_folium
@@ -11,4 +10,3 @@ shapely
 scikit-learn
 overpy
 googlemaps
-streamlit_extras

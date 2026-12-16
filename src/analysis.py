@@ -15,16 +15,29 @@ from shapely.geometry import Point, Polygon, MultiPolygon
 from sklearn.cluster import KMeans
 import overpy
 import googlemaps
+from enum import Enum
 
 import src.config as cfg
-from src.secret import GOOGLE_API
+
+class ScoreFormula(Enum):
+    TIME = "Avg Time"
+    VELOCITY = "Avg Velocity"
+    DISTANCE_WEIGHT_VELOCITY = "Avg velocity / Avg Distance"
+    TIME_DISTANCE = "Avg 1/ (Time * Distance)"
+    HARMONIC_TIME = "Avg 1/ Time"
+
 
 
 class PublicTransportAnalysis:
 
-    def __init__(self, initial_n_api_call = 0):
+    def __init__(self, initial_n_api_call=0, max_api_elements=None):
         self.logger = self.setup_logger()
         self.n_api_call = initial_n_api_call
+        self.max_api_elements = (cfg.MONTHLY_MAX_FREE_GOOGLE_API_CALLS
+                                 if max_api_elements is None else max_api_elements)
+        if not 0 <= self.n_api_call <= self.max_api_elements:
+            raise ValueError("Invalid API element budget")
+        self.score_formula = ScoreFormula.TIME
 
     @staticmethod
     def setup_logger(
@@ -191,7 +204,7 @@ class PublicTransportAnalysis:
         # Add city information
         df_province = gpd.read_parquet(cfg.province_shape_path)
         stops_gdf = gpd.sjoin(stops_gdf, df_province, predicate="within", how="left")
-        stops_gdf = stops_gdf[["name", "geoemtry", cfg.TAG_PROVINCIA]]
+        stops_gdf = stops_gdf[["name", "geometry", cfg.TAG_PROVINCIA]]
 
         # Save to Parquet
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -203,7 +216,7 @@ class PublicTransportAnalysis:
     def get_public_stops(path = cfg.public_stop_path):
         stops = gpd.read_parquet(path)
         if stops.crs is None:
-            stops.set_crs(cfg.SHAPE_CRS)
+            stops = stops.set_crs(cfg.SHAPE_CRS)
         return stops
 
     def filter_grid_points(
@@ -343,7 +356,7 @@ class PublicTransportAnalysis:
 
         except Exception as e:
             self.logger.error(f"Error loading cached results from {output_file}: {e}")
-            return None
+            raise ValueError(f"Unable to read route cache {output_file}; no API calls made.") from e
 
     @staticmethod
     def _create_key(
@@ -416,9 +429,9 @@ class PublicTransportAnalysis:
             with open(output_file, "w", newline="") as f:
                 writer = csv.writer(f)
                 writer.writerow([
-                    "origin_longitude", "origin_latitude",
-                    "destination_longitude", "destination_latitude",
-                    "provincia_name", "duration_seconds", "distance_meters"
+                    "origin_x", "origin_y",
+                    "destination_x", "destination_y",
+                    "provincia_name", "duration", "distance"
                 ])
 
         with open(output_file, "a", newline="") as f:
@@ -442,6 +455,7 @@ class PublicTransportAnalysis:
         output_file: str,
         provincia_name: str,
         departure_time: datetime,
+        cached_results: Optional[pd.DataFrame] = None
     ):
         """
         Use Google Maps Distance Matrix API to calculate travel times and distances.
@@ -452,65 +466,74 @@ class PublicTransportAnalysis:
             api_key (str): Google Maps API key.
             output_file (str): Path to the CSV file for saving results.
             provincia_name (str): Name of the provincia.
-            departure_time (datetime): Datetime for the google maps api calculation.
+            departure_time (datetime): Datetime for the Google Maps api calculation.
+            cached_results (Optional[pd.DataFrame]): DataFrame with cached results.
         """
-        # Load cached results
-        cached_results = self.load_cached_results(output_file, provincia_name)
 
-        # Initialize the output file if not already present
-        if not os.path.exists(output_file):
-            with open(output_file, "w", newline="") as f:
-                writer = csv.writer(f)
-                writer.writerow(["origin_x", "origin_y", "destination_x", "destination_y", "provincia_name", "duration", "distance"])
+        # Request only missing origin/destination pairs, including partially cached batches.
+        # The budget is measured in matrix elements, not HTTP requests.
+        from collections import defaultdict
 
-        # Generate unique keys for origins and destinations
-        destinations["key"] = self._create_key(destinations, geometry_column="geometry")
+        if origins.empty or destinations.empty:
+            return
+
+        output_file = Path(output_file)
+        output_file.parent.mkdir(parents=True, exist_ok=True)
+        if not output_file.exists():
+            with output_file.open("w", newline="") as f:
+                csv.writer(f).writerow(["origin_x", "origin_y", "destination_x",
+                    "destination_y", "provincia_name", "duration", "distance"])
+
+        origins = origins.copy()
+        destinations = destinations.copy()
         origins["key"] = self._create_key(origins, geometry_column="geometry")
+        destinations["key"] = self._create_key(destinations, geometry_column="geometry")
+        origins = origins.drop_duplicates("key").set_index("key", drop=False)
+        destinations = destinations.drop_duplicates("key").set_index("key", drop=False)
 
-        if (cached_results is not None) and (len(cached_results) > 0):
-            # Filter destinations already processed for all origins
-            destinations = self._filter_processed_destinations(destinations, origins, cached_results)
-            # Filter origins already processed for all destinations
-            origins = self._filter_processed_origins(origins, destinations, cached_results)
+        processed = defaultdict(set)
+        if cached_results is not None and not cached_results.empty:
+            for origin_key, destination_key in cached_results[
+                ["origin_key", "destination_key"]
+            ].itertuples(index=False, name=None):
+                processed[origin_key].add(destination_key)
 
-        while not origins.empty:
-            # Calculate the number of origins per batch based on remaining API calls
-            n_max_api_per_batch = min(
-                cfg.MAX_N_ITEMS_GOOGLE_MAPS_API_SINGLE_RUN,
-                cfg.MONTHLY_MAX_FREE_GOOGLE_API_CALLS - self.n_api_call
-            )
-            if n_max_api_per_batch < len(destinations):
-                self.logger.warning("Monthly API call limit reached. Stopping further processing.")
-                break
+        # Batch origins with identical missing destinations.
+        dest_keys = tuple(destinations.index)
+        groups = defaultdict(list)
+        for key in origins.index:
+            missing = tuple(d for d in dest_keys if d not in processed[key])
+            if missing:
+                groups[missing].append(key)
 
-            n_origins_per_batch = int(n_max_api_per_batch // cfg.N_MAX_DESTINATION)
-            batch_origins = origins.iloc[:n_origins_per_batch]
+        max_elements = min(int(cfg.MAX_N_ITEMS_GOOGLE_MAPS_API_SINGLE_RUN), 100)
+        max_dest = min(int(cfg.N_MAX_DESTINATION), 25, max_elements)
+        if max_dest <= 0:
+            raise ValueError("Invalid matrix batch limits")
 
-            _destinations = destinations.copy()
-            while not _destinations.empty:
-                batch_destinations = _destinations.iloc[:cfg.N_MAX_DESTINATION]
-                # Check pair in batch
-                if (cached_results is None) or (len(cached_results) == 0):
-                    self.run_google_distance_matrix(batch_origins, batch_destinations, api_key, output_file,
-                                                    departure_time=departure_time, provincia_name=provincia_name)
-                else:
-                    check = (
-                            cached_results["destination_key"].isin(batch_destinations.key)
-                            & (cached_results["origin_key"].isin(batch_origins.key))
-                            )
-                    if check.sum() == 0:
-                        self.run_google_distance_matrix(batch_origins, batch_destinations, api_key, output_file,
-                                                   departure_time=departure_time, provincia_name=provincia_name)
-                    else:
-                        for d in batch_destinations:
-                            for o in batch_origins:
-                                check = (cached_results["destination_key"]==d.key) & (cached_results["origin_key"]==o.key)
-                                if check.sum() == 0:
-                                    self.run_google_distance_matrix([o], [d], api_key, output_file,
-                                                               departure_time=departure_time, provincia_name=provincia_name)
-
-                _destinations = _destinations.iloc[cfg.N_MAX_DESTINATION:]
-            origins = origins.iloc[n_origins_per_batch:]
+        for missing, origin_keys in groups.items():
+            pos = 0
+            while pos < len(missing):
+                remaining = self.max_api_elements - self.n_api_call
+                if remaining <= 0:
+                    self.logger.warning("API element budget reached; resume using the saved cache.")
+                    return
+                dest_count = min(max_dest, remaining, len(missing) - pos)
+                batch_dest = destinations.loc[list(missing[pos:pos + dest_count])]
+                oi = 0
+                while oi < len(origin_keys):
+                    remaining = self.max_api_elements - self.n_api_call
+                    origin_count = min(25, max_elements // dest_count, remaining // dest_count,
+                                       len(origin_keys) - oi)
+                    if origin_count <= 0:
+                        self.logger.warning("Insufficient budget for next batch; resume using saved cache.")
+                        return
+                    batch_orig = origins.loc[origin_keys[oi:oi + origin_count]]
+                    self.run_google_distance_matrix(
+                        batch_orig, batch_dest, api_key, str(output_file),
+                        departure_time=departure_time, provincia_name=provincia_name)
+                    oi += origin_count
+                pos += dest_count
 
     def _filter_processed_destinations(self, destinations, origins, cached_results):
         """Remove destinations already processed for all origins."""
@@ -550,6 +573,11 @@ class PublicTransportAnalysis:
         """
         Queries the Google Distance Matrix API and saves results for given origins and destinations.
         """
+        elements = len(origins) * len(destinations)
+        if (not elements or elements > min(cfg.MAX_N_ITEMS_GOOGLE_MAPS_API_SINGLE_RUN, 100)
+                or len(origins) > 25 or len(destinations) > 25
+                or self.n_api_call + elements > self.max_api_elements):
+            raise ValueError("Distance Matrix request exceeds configured element or batch limit")
         # Compute air-line distances in EPSG:32632
         air_line_distances = []
         for origin_geom in origins.geometry:
@@ -613,16 +641,22 @@ class PublicTransportAnalysis:
 
         grid = self.generate_grid_with_resolutions(provincia['geometry'], resolutions=[output_resolution, evaluation_resolution])
 
+        cached_results = self.load_cached_results(output_file, provincia[cfg.TAG_PROVINCIA])
+
         stop = self.get_public_stops()
         stop = stop[stop[cfg.TAG_PROVINCIA] == provincia[cfg.TAG_PROVINCIA]]
         grid = self.filter_grid_points(grid, stop, max_distance=max_distance)
-        destinations = self.calculate_clusters(grid[grid["resolution"] >= evaluation_resolution], num_clusters=evaluation_n_points)
-        destinations = self.aggregate_clusters(destinations)
+        if (cached_results is None) or (cached_results.shape[0] == 0):
+            destinations = self.calculate_clusters(grid[grid["resolution"] >= evaluation_resolution], num_clusters=evaluation_n_points)
+            destinations = self.aggregate_clusters(destinations)
+        else:
+            destinations = self.restore_destination_from_routes(cached_results, grid[
+                grid["resolution"] == evaluation_resolution].copy())
 
         grid = grid[grid["resolution"] >= output_resolution]
         self.calculate_durations_distances(origins=grid, destinations = destinations, api_key = api_key,
                                            output_file= output_file, provincia_name = provincia[cfg.TAG_PROVINCIA],
-                                           departure_time= departure_time)
+                                           departure_time= departure_time, cached_results=cached_results)
 
     def load_routes(
         self,
@@ -639,41 +673,30 @@ class PublicTransportAnalysis:
         df["destination_y"] = df["destination_y"].round(cfg.ROUNDING_COORDS)
         return df
 
-    def calculate_score_1(
+    def calculate_score(
         self,
         df: pd.DataFrame,
-    ) -> pd.DataFrame:
-        df = df[(df["origin_x"] != df["destination_x"]) | (df["origin_y"] != df["destination_y"])]
-        df["check"] = df["duration"].notnull() & (df["duration"]>0) & (df["distance"]>0)
-        df[cfg.SCORE_COLUMN] = np.where(
-            df["check"],
-            #1 / df["duration"],  # Media tempi di percorrenza
-            df["distance"] / df["duration"],  # Media delle velocità
-            1.2, # Media velocità a piedi (m/s)
-        )
-        df[cfg.SCORE_COLUMN] = df[cfg.SCORE_COLUMN] * df["size"]
-        mean_distances = df["distance"].mean()
-        df["distance"].fillna(mean_distances, inplace=True)
-        df["distance"] = df["distance"] * df["size"]
-        agg_func = {
-            cfg.SCORE_COLUMN: (cfg.SCORE_COLUMN, "sum"),
-            "distance": ("distance", "sum"),
-            "size": ("size", "sum"),
-            "count": ("check", "sum"),
-        }
-        df = df.groupby(["origin_x", "origin_y"]).agg(**agg_func).reset_index()
-        df[cfg.SCORE_COLUMN] = df[cfg.SCORE_COLUMN] / df["size"]
-        df["distance"] = df["distance"] / df["size"]
-        #df = df[df["count"] >= 45]
-        df[cfg.SCORE_COLUMN] = df[cfg.SCORE_COLUMN] / df["distance"]
-        df[cfg.SCORE_COLUMN] = df[cfg.SCORE_COLUMN].clip(1.2 / mean_distances) #
-        df = gpd.GeoDataFrame(df.drop(columns = ["origin_x", "origin_y"]),
-                              geometry=gpd.points_from_xy(df["origin_x"], df["origin_y"]), crs=cfg.GOOGLE_MAPS_CRS)
-        df.to_crs(cfg.SHAPE_CRS, inplace=True)
-        df[cfg.SCORE_COLUMN] = (df[cfg.SCORE_COLUMN] - df[cfg.SCORE_COLUMN].min()) / (df[cfg.SCORE_COLUMN].max() - df[cfg.SCORE_COLUMN].min())
+        method: ScoreFormula = None,
+        flag_normalize: bool = True,
+    ):
+        method = method or self.score_formula
+        if method == ScoreFormula.TIME:
+            df = self.calculate_score_1(df)
+        elif method == ScoreFormula.VELOCITY:
+            df = self.calculate_score_2(df)
+        elif method == ScoreFormula.DISTANCE_WEIGHT_VELOCITY:
+            df = self.calculate_score_3(df)
+        elif method == ScoreFormula.TIME_DISTANCE:
+            df = self.calculate_score_4(df)
+        elif method == ScoreFormula.HARMONIC_TIME:
+            df = self.calculate_score_5(df)
+
+        if flag_normalize:
+            df[cfg.SCORE_COLUMN] = (df[cfg.SCORE_COLUMN] - df[cfg.SCORE_COLUMN].min()) / (
+                    df[cfg.SCORE_COLUMN].max() - df[cfg.SCORE_COLUMN].min())
         return df
 
-    def calculate_score_2(
+    def calculate_score_1(
         self,
         df: pd.DataFrame,
     ) -> pd.DataFrame:
@@ -699,11 +722,30 @@ class PublicTransportAnalysis:
         df["check"] = df["check"] >= 10
         min_value = df.loc[df["check"], cfg.SCORE_COLUMN].min()
         df.loc[df["check"], cfg.SCORE_COLUMN] = min_value
-        df = gpd.GeoDataFrame(df.drop(columns = ["origin_x", "origin_y"]),
-                              geometry=gpd.points_from_xy(df["origin_x"], df["origin_y"]), crs=cfg.GOOGLE_MAPS_CRS)
-        df.to_crs(cfg.SHAPE_CRS, inplace=True)
-        df[cfg.SCORE_COLUMN] = np.log(df[cfg.SCORE_COLUMN])
-        df[cfg.SCORE_COLUMN] = 1 - (df[cfg.SCORE_COLUMN] - df[cfg.SCORE_COLUMN].min()) / (df[cfg.SCORE_COLUMN].max() - df[cfg.SCORE_COLUMN].min())
+
+        #df[cfg.SCORE_COLUMN] = -np.log(df[cfg.SCORE_COLUMN])
+        df[cfg.SCORE_COLUMN] = -df[cfg.SCORE_COLUMN]
+        return df
+
+    def calculate_score_2(
+        self,
+        df: pd.DataFrame,
+    ) -> pd.DataFrame:
+        df = df[(df["origin_x"] != df["destination_x"]) | (df["origin_y"] != df["destination_y"])]
+        df["check"] = df["duration"].notnull() & (df["duration"]>0) & (df["distance"]>0)
+        df[cfg.SCORE_COLUMN] = np.where(
+            df["check"],
+            df["distance"] / df["duration"],
+            1.2,
+        )
+        df[cfg.SCORE_COLUMN] = df[cfg.SCORE_COLUMN] * df["size"]
+        agg_func = {
+            cfg.SCORE_COLUMN: (cfg.SCORE_COLUMN, "sum"),
+            "size": ("size", "sum"),
+        }
+        df = df.groupby(["origin_x", "origin_y"]).agg(**agg_func).reset_index()
+        df[cfg.SCORE_COLUMN] = df[cfg.SCORE_COLUMN] / df["size"]
+        df[cfg.SCORE_COLUMN] = df[cfg.SCORE_COLUMN].clip(1.2)
         return df
 
     def calculate_score_3(
@@ -714,22 +756,25 @@ class PublicTransportAnalysis:
         df["check"] = df["duration"].notnull() & (df["duration"]>0) & (df["distance"]>0)
         df[cfg.SCORE_COLUMN] = np.where(
             df["check"],
-            #1 / df["duration"],  # Media tempi di percorrenza
-            df["distance"] / df["duration"],  # Media delle velocità
-            1.2, # Media velocità a piedi (m/s)
+            df["distance"] / df["duration"],
+            1.2,
         )
         df[cfg.SCORE_COLUMN] = df[cfg.SCORE_COLUMN] * df["size"]
+        mean_distances = df["distance"].mean()
+        df["distance"].fillna(mean_distances, inplace=True)
+        df["distance"] = df["distance"] * df["size"]
         agg_func = {
             cfg.SCORE_COLUMN: (cfg.SCORE_COLUMN, "sum"),
+            "distance": ("distance", "sum"),
             "size": ("size", "sum"),
+            "count": ("check", "sum"),
         }
         df = df.groupby(["origin_x", "origin_y"]).agg(**agg_func).reset_index()
         df[cfg.SCORE_COLUMN] = df[cfg.SCORE_COLUMN] / df["size"]
-        df[cfg.SCORE_COLUMN] = df[cfg.SCORE_COLUMN].clip(1.2) #
-        df = gpd.GeoDataFrame(df.drop(columns = ["origin_x", "origin_y"]),
-                              geometry=gpd.points_from_xy(df["origin_x"], df["origin_y"]), crs=cfg.GOOGLE_MAPS_CRS)
-        df.to_crs(cfg.SHAPE_CRS, inplace=True)
-        df[cfg.SCORE_COLUMN] = (df[cfg.SCORE_COLUMN] - df[cfg.SCORE_COLUMN].min()) / (df[cfg.SCORE_COLUMN].max() - df[cfg.SCORE_COLUMN].min())
+        df["distance"] = df["distance"] / df["size"]
+        df[cfg.SCORE_COLUMN] = df[cfg.SCORE_COLUMN] / df["distance"]
+        df[cfg.SCORE_COLUMN] = df[cfg.SCORE_COLUMN].clip(1.2 / mean_distances) #
+
         return df
 
     def calculate_score_4(
@@ -758,11 +803,7 @@ class PublicTransportAnalysis:
         df["weights"] = df["weights"] / df["size"]
         df[cfg.SCORE_COLUMN] = df[cfg.SCORE_COLUMN] /df["weights"]
 
-        df = gpd.GeoDataFrame(df.drop(columns=["origin_x", "origin_y"]),
-                              geometry=gpd.points_from_xy(df["origin_x"], df["origin_y"]), crs=cfg.GOOGLE_MAPS_CRS)
-        df.to_crs(cfg.SHAPE_CRS, inplace=True)
-        df[cfg.SCORE_COLUMN] = (df[cfg.SCORE_COLUMN] - df[cfg.SCORE_COLUMN].min()) / (
-                    df[cfg.SCORE_COLUMN].max() - df[cfg.SCORE_COLUMN].min())
+
         return df
 
     def calculate_score_5(
@@ -784,12 +825,6 @@ class PublicTransportAnalysis:
         }
         df = df.groupby(["origin_x", "origin_y"]).agg(**agg_func).reset_index()
         df[cfg.SCORE_COLUMN] = df[cfg.SCORE_COLUMN] / df["size"]
-
-        df = gpd.GeoDataFrame(df.drop(columns=["origin_x", "origin_y"]),
-                              geometry=gpd.points_from_xy(df["origin_x"], df["origin_y"]), crs=cfg.GOOGLE_MAPS_CRS)
-        df.to_crs(cfg.SHAPE_CRS, inplace=True)
-        df[cfg.SCORE_COLUMN] = (df[cfg.SCORE_COLUMN] - df[cfg.SCORE_COLUMN].min()) / (
-                    df[cfg.SCORE_COLUMN].max() - df[cfg.SCORE_COLUMN].min())
         return df
 
     def create_output_provincia(
@@ -799,6 +834,7 @@ class PublicTransportAnalysis:
         evaluation_resolution: float,
         routes_path: str = cfg.public_transport_routes_path,
         plot_path: Optional[str] = "default",
+        score_path: Path = cfg.score_data_path,
     ):
         provincia = self._get_provincia_series(provincia)
 
@@ -822,9 +858,13 @@ class PublicTransportAnalysis:
         df = df.merge(score_df, on=["origin_x", "origin_y", "destination_x", "destination_y"], how="left")
         del grid, destinations, score_df
 
-        df = self.calculate_score_1(df)
-        self.plot_provincia_result(provincia, df, path = plot_path)
-        self.create_grid_points_file(df, provincia_name=provincia[cfg.TAG_PROVINCIA])
+        df = self.calculate_score(df)
+        df = gpd.GeoDataFrame(df.drop(columns=["origin_x", "origin_y"]),
+                              geometry=gpd.points_from_xy(df["origin_x"], df["origin_y"]), crs=cfg.GOOGLE_MAPS_CRS)
+        df.to_crs(cfg.SHAPE_CRS, inplace=True)
+        if plot_path is not None:
+            self.plot_provincia_result(provincia, df, path=plot_path)
+        self.create_grid_points_file(df, provincia_name=provincia[cfg.TAG_PROVINCIA], path=Path(score_path))
         return df
 
     def restore_destination_from_routes(
@@ -860,6 +900,8 @@ class PublicTransportAnalysis:
         df["latitude"] = df.geometry.y
         df = df[["longitude", "latitude", cfg.SCORE_COLUMN]]
         df["provincia"] = provincia_name
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
         if path.is_file():
             df_old = pd.read_csv(path)
             df_old = df_old[df_old["provincia"]!=provincia_name]
@@ -931,21 +973,5 @@ class PublicTransportAnalysis:
         plt.show()
 
 
-if __name__== "__main__":
-    # Download public stops
-    #PublicTransportAnalysis().download_public_transport_stops()
-
-    # Plot Grids selection
-    #PublicTransportAnalysis().plot_grid_creation("Milano")
-
-    # Calculate Distances
-    #public_transport = PublicTransportAnalysis(initial_n_api_call=0)
-    #public_transport.process_province(
-    #    provincia = "Milano",
-    #    output_resolution = 500,
-    #    evaluation_resolution = 2000,
-    #    api_key = GOOGLE_API,
-    #)
-
-    # PLot Results
-    PublicTransportAnalysis().create_output_provincia(provincia = "Milano", output_resolution=500, evaluation_resolution = 2000)
+if __name__ == "__main__":
+    print("Use python -m tools.run_analysis --help to choose an explicit analysis operation.")
