@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Local IDE and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Credentials
+.env
+.env.*
+!.env.example
+src/secret.py
+.streamlit/secrets.toml
+
+# Local datasets, caches and logs
+/data/input/
+/data/log/
+/data/output/
+*.log
+*.bak
+
+# Generated static site and local migration notes
+/site_dist/
+/ISTRUZIONI_MIGRAZIONE.md
