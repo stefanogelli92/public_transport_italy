@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="utf-8"><meta name="description" content="Interactive geospatial data science project on public transport accessibility in Milan and Rome."><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Public Transport Italy | Stefano Gelli</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="anonymous">
 <link rel="stylesheet" href="style.css">
@@ -10,7 +10,11 @@
 <header><div class="wrap top"><a class="brand" href="#overview">PUBLIC TRANSPORT <span>ITALY</span></a><div class="language"><button id="en" aria-pressed="true">EN</button><button id="it" aria-pressed="false">IT</button></div></div></header>
 <main class="wrap">
 <section class="hero" id="overview"><div class="eyebrow" id="eyebrow">APPLIED DATA SCIENCE · GEOSPATIAL ANALYTICS</div><h1 id="title">Public transport accessibility</h1><p id="intro"></p><div class="facts"><div><strong>500 × 500 m</strong><span id="resolution">Grid resolution</span></div><div><strong id="coverage-value">—</strong><span id="coverage">Pilot area</span></div><div><strong>2025</strong><span id="year">Historical analysis</span></div></div><nav><a href="#explore" id="nav-map">Explore</a><a href="#method" id="nav-method">Methodology</a><a href="#data" id="nav-data">Data & code</a></nav></section>
-<section id="explore" class="section"><div class="section-heading"><div><p class="eyebrow" id="map-kicker">RESULTS</p><h2 id="map-title">Explore the pilot area</h2></div><button id="reset" hidden>Reset view</button></div><p id="map-intro"></p><div id="status" role="status" class="notice"></div><div id="map-panel" hidden><div class="map-toolbar"><label id="filter-label" for="province">Province</label><select id="province"></select><span id="count"></span></div><div id="map" aria-label="Accessibility score map"></div><div class="legend"><span id="low">Lower relative score</span><i></i><span id="high">Higher relative score</span></div><p class="fine" id="map-note"></p></div></section>
+<section id="explore" class="section"><div class="section-heading"><div><p class="eyebrow" id="map-kicker">RESULTS</p><h2 id="map-title">Explore the pilot area</h2></div><button id="reset" hidden>Reset view</button></div><p id="map-intro"></p><div id="status" role="status" class="notice"></div><div id="map-panel" hidden><div class="map-toolbar"><label id="filter-label" for="province">Province</label><select id="province"></select><span id="count"></span></div>
+<div class="map-tools"><label class="toggle"><input id="show-min" type="checkbox"> <span id="show-min-label">Show minimum scores</span></label>
+<form id="location-search"><label for="location" id="location-label">Find coordinates</label><div class="search-row"><input id="location" placeholder="45.46, 9.19" required><button id="find-location" type="submit">Find</button></div><small id="search-help">Latitude, longitude. <a href="https://www.openstreetmap.org/" target="_blank" rel="noopener">Find an address on OpenStreetMap</a>.</small></form></div>
+<div id="search-status" role="status" class="fine"></div><div id="map" aria-label="Accessibility score map"></div><div class="legend"><span id="low">Lower relative score</span><i></i><span id="high">Higher relative score</span></div><p class="fine" id="map-note"></p>
+</div></section>
 <section id="method" class="section"><p class="eyebrow" id="method-kicker">APPROACH</p><h2 id="method-title">Methodology</h2><p id="method-intro"></p><div id="objective"></div><div id="steps" class="steps"></div><div id="limitations" class="limit"></div></section>
 <section id="data" class="section"><p class="eyebrow" id="data-kicker">REPRODUCIBILITY</p><h2 id="data-title">Data & code</h2><p id="data-intro"></p><div class="actions"><a class="button primary" href="https://github.com/stefanogelli92/public_transport_italy" target="_blank" rel="noopener" id="repo">View source code ↗</a><a class="button" id="download" href="data/output/public_transport_score_grid.csv" download hidden>Download CSV</a></div><div id="schema"></div></section>
 </main><footer><div class="wrap"><span>Stefano Gelli · Public Transport Italy</span><span id="footer-note">Independent analytical project</span></div></footer>
