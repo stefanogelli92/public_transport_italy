@@ -32,3 +32,9 @@ src/secret.py
 # Generated static site and local migration notes
 /site_dist/
 /ISTRUZIONI_MIGRAZIONE.md
+
+# Local experiments and temporary files
+data/Indice composito*.csv
+quante_carte_gold_hai.csv
+src/*.pdf
+src/prova*.xlsx
